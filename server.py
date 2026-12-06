@@ -3,32 +3,24 @@ import threading
 import json
 import struct
 import argparse
-
+import queue
+import secrets
+import time
 
 HOST = "0.0.0.0"
 GAME_ID = "GAME-001"
+GRACE_SECONDS = 60
+MAX_MESSAGE = 65536
 
-clients = []
-clients_lock = threading.Lock()
+# One lock protects the room, player records, board and message ordering.
 game_lock = threading.Lock()
-
-board = [
-    ["", "", ""],
-    ["", "", ""],
-    ["", "", ""]
-]
-
+clients = {}
+board = [["", "", ""] for _ in range(3)]
 current_turn = "P1"
 state_version = 0
 game_started = False
 game_over = False
-
-scores = {
-    "P1": 0,
-    "P2": 0,
-    "draws": 0
-}
-
+scores = {"P1": 0, "P2": 0, "draws": 0}
 
 def validate_port(value):
     try:
@@ -93,6 +85,9 @@ def receive_message(sock):
         header
     )[0]
 
+    if not 0 < length <= MAX_MESSAGE:
+        raise ValueError("Invalid message length")
+
     payload = recv_exact(
         sock,
         length
@@ -119,49 +114,6 @@ def send_message(sock, message):
     sock.sendall(
         header + payload
     )
-
-
-def send_error(
-    client_socket,
-    request_id,
-    player_id,
-    error_message
-):
-    message = {
-        "version": 1,
-        "msg_type": "ERROR",
-        "request_id": request_id,
-        "game_id": GAME_ID,
-        "player_id": player_id,
-        "state_version": state_version,
-        "payload": {
-            "message": error_message
-        }
-    }
-
-    send_message(
-        client_socket,
-        message
-    )
-
-
-def get_clients_snapshot():
-    with clients_lock:
-        return list(clients)
-
-
-def broadcast(message):
-    client_list = get_clients_snapshot()
-
-    for client in client_list:
-        try:
-            send_message(
-                client["socket"],
-                message
-            )
-
-        except OSError:
-            pass
 
 
 def check_winner():
@@ -214,539 +166,285 @@ def board_is_full():
     )
 
 
-def make_game_start_message():
-    with clients_lock:
-        players = []
-
-        for client in clients:
-            symbol = (
-                "X"
-                if client["player_id"] == "P1"
-                else "O"
-            )
-
-            players.append(
-                {
-                    "player_id":
-                        client["player_id"],
-                    "player_name":
-                        client["player_name"],
-                    "symbol":
-                        symbol
-                }
-            )
-
-    return {
-        "version": 1,
-        "msg_type": "GAME_START",
-        "request_id": None,
-        "game_id": GAME_ID,
-        "player_id": None,
-        "state_version": state_version,
-        "payload": {
-            "players": players,
-            "first_turn": current_turn,
-            "board": [
-                row[:]
-                for row in board
-            ]
-        }
-    }
-
-
-def make_state_update_message():
-    return {
-        "version": 1,
-        "msg_type": "STATE_UPDATE",
-        "request_id": None,
-        "game_id": GAME_ID,
-        "player_id": None,
-        "state_version": state_version,
-        "payload": {
-            "board": [
-                row[:]
-                for row in board
-            ],
-            "current_turn":
-                current_turn
-        }
-    }
-
-
-def make_game_over_message(
-    result,
-    winner_player_id
-):
-    return {
-        "version": 1,
-        "msg_type": "GAME_OVER",
-        "request_id": None,
-        "game_id": GAME_ID,
-        "player_id": None,
-        "state_version": state_version,
-        "payload": {
-            "board": [
-                row[:]
-                for row in board
-            ],
-            "result":
-                result,
-            "winner_player_id":
-                winner_player_id,
-            "scores":
-                scores.copy()
-        }
-    }
-
-
-def process_move(
-    client_socket,
-    message,
-    player_id
-):
-    global current_turn
-    global state_version
-    global game_over
-
-    request_id = message.get(
-        "request_id"
-    )
-
-    payload = message.get(
-        "payload",
-        {}
-    )
-
-    update_message = None
-    game_over_message = None
-
-    with game_lock:
-        if not game_started:
-            send_error(
-                client_socket,
-                request_id,
-                player_id,
-                "Game has not started"
-            )
-
-            return
-
-        if game_over:
-            send_error(
-                client_socket,
-                request_id,
-                player_id,
-                "Game is already over"
-            )
-
-            return
-
-        if player_id != current_turn:
-            send_error(
-                client_socket,
-                request_id,
-                player_id,
-                "It is not your turn"
-            )
-
-            return
-
-        row = payload.get(
-            "row"
-        )
-
-        col = payload.get(
-            "col"
-        )
-
-        if (
-            not isinstance(row, int)
-            or not isinstance(col, int)
-            or row < 0
-            or row > 2
-            or col < 0
-            or col > 2
-        ):
-            send_error(
-                client_socket,
-                request_id,
-                player_id,
-                "Row and column must be between 0 and 2"
-            )
-
-            return
-
-        if board[row][col] != "":
-            send_error(
-                client_socket,
-                request_id,
-                player_id,
-                "Board position is already occupied"
-            )
-
-            return
-
-        symbol = (
-            "X"
-            if player_id == "P1"
-            else "O"
-        )
-
-        board[row][col] = symbol
-
-        state_version += 1
-
-        winner_symbol = check_winner()
-
-        if winner_symbol is not None:
-            winner_player_id = (
-                "P1"
-                if winner_symbol == "X"
-                else "P2"
-            )
-
-            scores[
-                winner_player_id
-            ] += 1
-
-            game_over = True
-
-            game_over_message = (
-                make_game_over_message(
-                    "WIN",
-                    winner_player_id
-                )
-            )
-
-        elif board_is_full():
-            scores["draws"] += 1
-
-            game_over = True
-
-            game_over_message = (
-                make_game_over_message(
-                    "DRAW",
-                    None
-                )
-            )
-
-        else:
-            if current_turn == "P1":
-                current_turn = "P2"
-
-            else:
-                current_turn = "P1"
-
-            update_message = (
-                make_state_update_message()
-            )
-
-    if update_message is not None:
-        broadcast(
-            update_message
-        )
-
-    if game_over_message is not None:
-        broadcast(
-            game_over_message
-        )
-
-
-def handle_client(
-    client_socket,
-    address
-):
-    global game_started
-
-    player_id = None
-
-    try:
-        message = receive_message(
-            client_socket
-        )
-
-        if message is None:
-            return
-
-        print(
-            f"Received from {address}: "
-            f"{message}"
-        )
-
-        if message.get(
-            "msg_type"
-        ) != "CONNECT":
-            send_error(
-                client_socket,
-                message.get(
-                    "request_id"
-                ),
-                None,
-                "First message must be CONNECT"
-            )
-
-            return
-
-        payload = message.get(
-            "payload",
-            {}
-        )
-
-        player_name = payload.get(
-            "player_name",
-            ""
-        )
-
-        if (
-            not isinstance(
-                player_name,
-                str
-            )
-            or not player_name.strip()
-        ):
-            send_error(
-                client_socket,
-                message.get(
-                    "request_id"
-                ),
-                None,
-                "Player name cannot be empty"
-            )
-
-            return
-
-        player_name = (
-            player_name.strip()
-        )
-
-        with clients_lock:
-            if len(clients) >= 2:
-                too_many_players = True
-
-            else:
-                too_many_players = False
-
-                if len(clients) == 0:
-                    player_id = "P1"
-
-                else:
-                    player_id = "P2"
-
-                clients.append(
-                    {
-                        "socket":
-                            client_socket,
-                        "address":
-                            address,
-                        "player_id":
-                            player_id,
-                        "player_name":
-                            player_name
-                    }
-                )
-
-        if too_many_players:
-            send_error(
-                client_socket,
-                message.get(
-                    "request_id"
-                ),
-                None,
-                "Game already has two players"
-            )
-
-            return
-
-        print(
-            f"{player_id} joined the game"
-        )
-
-        if player_id == "P1":
-            lobby_wait = {
-                "version": 1,
-                "msg_type":
-                    "LOBBY_WAIT",
-                "request_id":
-                    message.get(
-                        "request_id"
-                    ),
-                "game_id":
-                    GAME_ID,
-                "player_id":
-                    "P1",
-                "state_version":
-                    state_version,
-                "payload": {
-                    "message":
-                        "Waiting for Player 2"
-                }
-            }
-
-            send_message(
-                client_socket,
-                lobby_wait
-            )
-
-        with clients_lock:
-            ready_to_start = (
-                len(clients) == 2
-            )
-
-        if ready_to_start:
-            with game_lock:
-                if not game_started:
-                    game_started = True
-
-                    game_start_message = (
-                        make_game_start_message()
-                    )
-
-                else:
-                    game_start_message = None
-
-            if (
-                game_start_message
-                is not None
-            ):
-                broadcast(
-                    game_start_message
-                )
-
-        while True:
-            message = receive_message(
-                client_socket
-            )
-
-            if message is None:
-                break
-
-            print(
-                f"Received from {address}: "
-                f"{message}"
-            )
-
-            msg_type = message.get(
-                "msg_type"
-            )
-
-            if msg_type == "MOVE":
-                process_move(
-                    client_socket,
-                    message,
-                    player_id
-                )
-
-            elif (
-                msg_type
-                == "DISCONNECT"
-            ):
-                break
-
-            else:
-                send_error(
-                    client_socket,
-                    message.get(
-                        "request_id"
-                    ),
-                    player_id,
-                    "Unsupported message type"
-                )
-
-    except (
-        ConnectionResetError,
-        BrokenPipeError,
-        json.JSONDecodeError,
-        OSError
-    ) as error:
-        print(
-            f"Connection error from "
-            f"{address}: {error}"
-        )
-
-    finally:
-        with clients_lock:
-            clients[:] = [
-                client
-                for client in clients
-                if client["socket"]
-                is not client_socket
-            ]
-
+class Connection:
+    """Each socket has a reader and a single ordered writer."""
+    def __init__(self, sock, address):
+        self.sock = sock
+        self.address = address
+        self.player_id = None
+        self.outbox = queue.Queue()
+
+    def close(self):
         try:
-            client_socket.close()
-
+            self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        self.sock.close()
+        self.outbox.put(None)
 
-        print(
-            f"Client disconnected: "
-            f"{address}"
-        )
+    def write_messages(self):
+        try:
+            while True:
+                message = self.outbox.get()
+                if message is None:
+                    return
+                send_message(self.sock, message)
+        except OSError as error:
+            disconnect(self, type(error).__name__)
+            self.close()
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def packet(kind, player_id=None, payload=None, request_id=None):
+    return {
+        "version": 1,
+        "msg_type": kind,
+        "request_id": request_id,
+        "game_id": GAME_ID,
+        "player_id": player_id,
+        "state_version": state_version,
+        "payload": payload if payload is not None else {}
+    }
+
+
+def paused():
+    return any(p["status"] == "TEMPORARILY_DISCONNECTED"
+               for p in clients.values())
+
+
+def snapshot():
+    return {
+        "board": [row[:] for row in board],
+        "scores": scores.copy(),
+        "current_turn": current_turn,
+        "paused": paused(),
+        "players": [{"player_id": pid, "player_name": p["name"],
+                     "symbol": "X" if pid == "P1" else "O",
+                     "status": p["status"]}
+                    for pid, p in clients.items()]
+    }
+
+
+def broadcast(kind, extra=None):
+    # Called with game_lock held. Queueing, not socket I/O, happens here.
+    for pid, player in clients.items():
+        conn = player["connection"]
+        if conn is not None:
+            data = snapshot()
+            if extra:
+                data.update(extra)
+            conn.outbox.put(packet(kind, pid, data))
+
+
+def reset_game():
+    global board, current_turn, state_version, game_started, game_over, scores
+    clients.clear()
+    board = [["", "", ""] for _ in range(3)]
+    current_turn = "P1"
+    state_version = 0
+    game_started = False
+    game_over = False
+    scores = {"P1": 0, "P2": 0, "draws": 0}
+
+
+def expire_session(pid, player, deadline):
+    global game_over
+    with game_lock:
+        if (clients.get(pid) is not player or player["deadline"] != deadline
+                or player["connection"] is not None or game_over):
+            return
+        game_over = True
+        log(f"{pid} reconnect grace period expired; match ended.")
+        broadcast("GAME_OVER", {"result": "ABANDONED",
+                               "winner_player_id": None})
+        if all(p["connection"] is None for p in clients.values()):
+            reset_game()
+
+
+def disconnect(conn, reason):
+    with game_lock:
+        pid = conn.player_id
+        player = clients.get(pid)
+        # A stale reader or writer must not remove a replacement socket.
+        if player is None or player["connection"] is not conn:
+            return
+        player["connection"] = None
+        log(f"Client disconnected: {pid} ({reason})")
+        if game_over:
+            if all(p["connection"] is None for p in clients.values()):
+                reset_game()
+            return
+        if not game_started:
+            del clients[pid]
+            return
+        player["status"] = "TEMPORARILY_DISCONNECTED"
+        deadline = time.monotonic() + GRACE_SECONDS
+        player["deadline"] = deadline
+        log(f"{pid} TEMPORARILY_DISCONNECTED; {GRACE_SECONDS}-second grace period")
+        log(f"State preserved: board={board}, scores={scores}, turn={current_turn}, version={state_version}")
+        broadcast("STATE_UPDATE", {"message": f"{player['name']} disconnected. Waiting for reconnect...",
+                                   "grace_seconds": GRACE_SECONDS})
+        timer = threading.Timer(GRACE_SECONDS, expire_session, args=(pid, player, deadline))
+        timer.daemon = True
+        timer.start()
+
+
+def register(conn, message):
+    global game_started
+    payload = message.get("payload")
+    if message.get("msg_type") != "CONNECT" or not isinstance(payload, dict):
+        return "First message must be CONNECT"
+    name = payload.get("player_name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 64:
+        return "Player name must contain 1 to 64 characters"
+    name = name.strip()
+    token = payload.get("resume_token")
+    with game_lock:
+        for pid, player in clients.items():
+            if player["name"] != name:
+                continue
+            if player["connection"] is not None:
+                return "Player name is already connected"
+            if game_over or not game_started or time.monotonic() >= player["deadline"]:
+                return "Reconnection grace period expired"
+            if (not isinstance(token, str) or not token.isascii()
+                    or not secrets.compare_digest(token, player["token"])):
+                return "Invalid reconnection credentials"
+            conn.player_id = pid
+            player.update(connection=conn, status="CONNECTED", deadline=None)
+            log(f"{pid} ({name}) reconnected; replacement socket attached")
+            log(f"STATE_RESUME: board={board}, scores={scores}, turn={current_turn}, version={state_version}")
+            broadcast("STATE_RESUME", {"message": f"{name} reconnected."})
+            return None
+        if game_started or game_over or len(clients) >= 2:
+            return "Game already has two players"
+        pid = "P1" if "P1" not in clients else "P2"
+        conn.player_id = pid
+        token = secrets.token_hex(24)
+        clients[pid] = {"name": name, "token": token, "connection": conn,
+                        "status": "CONNECTED", "deadline": None}
+        log(f"{pid} ({name}) joined the game")
+        # Credentials are sent privately, never in a broadcast or server log.
+        conn.outbox.put(packet("LOBBY_WAIT", pid, {"message": "Waiting for Player 2" if len(clients) == 1 else "Joining game...",
+                                                   "resume_token": token}, message.get("request_id")))
+        if len(clients) == 2:
+            game_started = True
+            broadcast("GAME_START", {"first_turn": current_turn})
+        return None
+
+
+def send_error(conn, message, reason):
+    data = snapshot()
+    data["message"] = reason
+    conn.outbox.put(packet("ERROR", conn.player_id, data, message.get("request_id")))
+
+
+def process_move(conn, message):
+    global current_turn, state_version, game_over
+    pid = conn.player_id
+    with game_lock:
+        player = clients.get(pid)
+        if player is None or player["connection"] is not conn:
+            return
+        if not game_started or game_over:
+            send_error(conn, message, "Game is not active")
+            return
+        if paused():
+            send_error(conn, message, "Game paused while waiting for reconnect")
+            return
+        if message.get("player_id") != pid or message.get("game_id") != GAME_ID:
+            send_error(conn, message, "Invalid player or game ID")
+            return
+        if message.get("state_version") != state_version:
+            send_error(conn, message, "State has changed; try again")
+            return
+        if pid != current_turn:
+            send_error(conn, message, "It is not your turn")
+            return
+        payload = message.get("payload")
+        if not isinstance(payload, dict):
+            send_error(conn, message, "Invalid move payload")
+            return
+        row, col = payload.get("row"), payload.get("col")
+        if type(row) is not int or type(col) is not int or row not in range(3) or col not in range(3):
+            send_error(conn, message, "Row and column must be between 0 and 2")
+            return
+        if board[row][col]:
+            send_error(conn, message, "Board position is already occupied")
+            return
+        board[row][col] = "X" if pid == "P1" else "O"
+        state_version += 1
+        log(f"MOVE {pid}: row={row}, col={col}; state_version={state_version}")
+        winner = check_winner()
+        if winner:
+            scores[pid] += 1
+            game_over = True
+            broadcast("GAME_OVER", {"result": "WIN", "winner_player_id": pid})
+        elif board_is_full():
+            scores["draws"] += 1
+            game_over = True
+            broadcast("GAME_OVER", {"result": "DRAW", "winner_player_id": None})
+        else:
+            current_turn = "P2" if pid == "P1" else "P1"
+            broadcast("STATE_UPDATE")
+
+
+def handle_client(client_socket, address):
+    conn = Connection(client_socket, address)
+    reason = "EOF (socket closed)"
+    try:
+        client_socket.settimeout(30)
+        message = receive_message(client_socket)
+        if message is None:
+            return
+        if not isinstance(message, dict):
+            raise ValueError("Message must be an object")
+        client_socket.settimeout(None)
+        error = register(conn, message)
+        if error:
+            send_message(client_socket, packet("ERROR", payload={"message": error}, request_id=message.get("request_id")))
+            return
+        threading.Thread(target=conn.write_messages, daemon=True).start()
+        while True:
+            message = receive_message(client_socket)
+            if message is None:
+                break
+            if not isinstance(message, dict):
+                raise ValueError("Message must be an object")
+            kind = message.get("msg_type")
+            if kind == "MOVE":
+                process_move(conn, message)
+            elif kind == "DISCONNECT":
+                reason = "DISCONNECT message"
+                break
+            else:
+                with game_lock:
+                    send_error(conn, message, "Unsupported message type")
+    except (OSError, ValueError) as error:
+        reason = type(error).__name__
+        log(f"Connection error from {address}: {reason}: {error}")
+    finally:
+        disconnect(conn, reason)
+        conn.close()
 
 
 def main():
     args = parse_args()
-
-    server_socket = socket.socket(
-        socket.AF_INET,
-        socket.SOCK_STREAM
-    )
-
-    server_socket.setsockopt(
-        socket.SOL_SOCKET,
-        socket.SO_REUSEADDR,
-        1
-    )
-
-    server_socket.bind(
-        (
-            HOST,
-            args.port
-        )
-    )
-
-    server_socket.listen()
-
-    print(
-        f"Server listening on port "
-        f"{args.port}"
-    )
-
-    try:
-        while True:
-            client_socket, address = (
-                server_socket.accept()
-            )
-
-            print(
-                f"Client connected: "
-                f"{address}"
-            )
-
-            client_thread = (
-                threading.Thread(
-                    target=handle_client,
-                    args=(
-                        client_socket,
-                        address
-                    ),
-                    daemon=True
-                )
-            )
-
-            client_thread.start()
-
-    except KeyboardInterrupt:
-        print(
-            "\nServer shutting down."
-        )
-
-    finally:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind((HOST, args.port))
+        server_socket.listen()
+        log(f"Server listening on {HOST}:{args.port}")
         try:
-            server_socket.close()
-
-        except OSError:
-            pass
+            while True:
+                sock, address = server_socket.accept()
+                log(f"Client connected: {address}")
+                threading.Thread(target=handle_client, args=(sock, address), daemon=True).start()
+        except KeyboardInterrupt:
+            log("Server shutting down.")
 
 
 if __name__ == "__main__":
