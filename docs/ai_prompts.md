@@ -132,3 +132,99 @@ Checking whether `row` and `col` have the correct type and range belongs to the
 protocol parser. Checking whether that board position is already occupied
 belongs to the server's game state. This keeps the generated parser focused on
 the schema I designed instead of letting it decide game behavior.
+
+---
+
+## Sprint 5 - AI Assistance and Testing
+
+### AI Tool Used
+
+ChatGPT
+
+### Areas Where I Used AI
+
+- Assistance with updating the Python client and server.
+- Suggestions for implementing stateful reconnection.
+- Reviewing thread safety and message ordering.
+- Providing troubleshooting suggestions for DNS and NAT.
+
+### Work I Completed
+
+I performed the network setup, configuration, deployment,
+and testing myself using VS Code, Cisco Modeling Labs,
+PowerShell, and Wireshark.
+
+My work included:
+
+- Configuring the Cisco router interfaces.
+- Setting up and verifying IP addresses, DHCP, and DNS.
+- Adding and configuring the external NAT connector.
+- Configuring NAT and verifying network connectivity.
+- Troubleshooting DNS and internet connectivity issues.
+- Installing Python on all three Alpine Linux nodes.
+- Transferring the Python files from Windows to CML.
+- Comparing SHA256 hashes to verify file integrity.
+- Running Python syntax checks.
+- Starting the server and both clients.
+- Testing normal gameplay and player turns.
+- Testing board and score synchronization.
+- Configuring latency, jitter, and packet loss in CML.
+- Testing gameplay under degraded network conditions.
+- Disconnecting and reconnecting a player during gameplay.
+- Verifying that the original game state was preserved.
+- Completing the game after reconnection.
+- Collecting and downloading packet captures.
+- Applying Wireshark filters and examining packets.
+- Collecting and organizing testing screenshots.
+- Exporting the final CML topology.
+- Committing and pushing project files to GitHub.
+
+### Sprint 5 Implementation Constraints
+
+The updated implementation continues to use TCP sockets,
+UTF-8 JSON messages, and a 4-byte big-endian length
+prefix.
+
+The server remains responsible for the official game
+board, scores, and player turns.
+
+The reconnect feature uses a 60-second grace period
+and a resume token to identify a returning player.
+
+### Testing and Verification
+
+I first tested the game locally on my computer and
+then deployed it inside the CML network.
+
+I configured the Client 1 network link with:
+
+- Latency: 200 ms
+- Jitter: 20 ms
+- Packet loss: 10%
+
+I tested how the game behaved under these conditions.
+I also disconnected Player 1 during an active game
+and reconnected using the same player name.
+
+The server preserved the board, scores, current turn,
+and state version. Both players were able to continue
+the game and received the same final results.
+
+I collected packet captures and examined TCP
+retransmissions and acknowledgment delays in Wireshark.
+
+Duplicate ACKs and out-of-order packets were not
+observed in the captures that I checked.
+
+### Final Review
+
+ChatGPT was used as an assistant for coding,
+troubleshooting, explanations, and documentation.
+
+I performed the actual network configuration,
+deployment, gameplay testing, packet captures,
+and verification.
+
+The results documented in this project are based on
+my actual testing, terminal output, server logs,
+screenshots, and Wireshark packet captures.
