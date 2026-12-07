@@ -122,3 +122,17 @@ collected captures.
 - sprint_5_topology.yaml - Updated CML topology
 - sprint_5_degraded_network.pcap - Primary packet capture
 - sprint_5_additional_tcp_capture.pcap - Additional TCP capture
+
+## Sprint 5 - Final Video Walkthrough
+
+The final video includes two parts:
+
+- Part 1: Network and Protocol Architecture
+- Part 2: Live Gameplay and Stateful Reconnection
+
+The video demonstrates the CML network setup, DHCP, DNS,
+TCP protocol, Wireshark analysis, network impairment,
+live gameplay, and player reconnection without losing
+the game state.
+
+[Download the Final Project Video](./sprint_5_video_walkthrough.mp4)
